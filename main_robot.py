@@ -147,7 +147,7 @@ def main():
     )
     service.start()
     try:
-        # TODO: Abfrag ob Robot Joint 1 = 0
+        # TODO: Abfrag ob Robot Joint 1 = 0 -> in jedem Aufruf erstmal abfrage if home? und in home dann abfrage, ob J1=0 und falls nicht, error meldung!
         vacuum.off()
         home(40)
         threading.Event().wait()
