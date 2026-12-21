@@ -126,3 +126,141 @@ def main():
 
     try:
         print("Initialisiere GPIO ...")
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(PUMP_PIN_1, GPIO.OUT, initial=GPIO.HIGH)
+        GPIO.setup(PUMP_PIN_2, GPIO.OUT, initial=GPIO.HIGH)
+        gpio_started = True
+        pump_off()
+
+        print("Verbinde mit mechArm 270 Pi: {} @ {}".format(
+            args.port, args.baud
+        ))
+        robot = MechArm270(args.port, args.baud)
+        print("Roboterverbindung initialisiert.")
+
+        pygame.init()
+        pygame.joystick.init()
+        pygame_started = True
+
+        if pygame.joystick.get_count() < 1:
+            raise RuntimeError("Kein Gamecontroller gefunden.")
+
+        joystick = pygame.joystick.Joystick(0)
+        joystick.init()
+        print("Controller erkannt: {}".format(joystick.get_name()))
+        print("Steuerung ist GESPERRT. START zum Aktivieren, SELECT zum Stoppen.")
+        print("X = Saugen EIN | Kreis = Saugen AUS | STRG+C = Programmende")
+
+        while running:
+            pygame.event.pump()
+
+            # Flanken der Tasten erkennen (einmal pro Tastendruck).
+            current_buttons = {
+                i: joystick.get_button(i)
+                for i in range(joystick.get_numbuttons())
+            }
+
+            def just_pressed(button):
+                return current_buttons.get(button, 0) and not previous_buttons.get(button, 0)
+
+            if just_pressed(BUTTON_START):
+                enabled = not enabled
+                active_command = None
+                stop_jog(robot)
+                print("Steuerung {}".format(
+                    "AKTIVIERT" if enabled else "GESPERRT"
+                ))
+
+            if just_pressed(BUTTON_SELECT):
+                enabled = False
+                active_command = None
+                stop_jog(robot)
+                print("STOP: Jog beendet, Steuerung gesperrt.")
+
+            if just_pressed(BUTTON_X):
+                pump_on()
+                pump_is_on = True
+                print("Sauger EIN")
+
+            if just_pressed(BUTTON_CIRCLE):
+                pump_off()
+                pump_is_on = False
+                print("Sauger AUS")
+
+            previous_buttons = current_buttons
+
+            if not enabled:
+                time.sleep(LOOP_DELAY)
+                continue
+
+            candidates = [
+                axis_to_command(joystick.get_axis(AXIS_J1), 1),
+                axis_to_command(joystick.get_axis(AXIS_J2), 2),
+                axis_to_command(joystick.get_axis(AXIS_J3), 3),
+                axis_to_command(joystick.get_axis(AXIS_J4), 4),
+            ]
+
+            # L1/R1 und L2/R2 sind digitale Tasten; pro Paar nur eine Richtung.
+            if joystick.get_button(BUTTON_L1):
+                candidates.append((5, 0, MAX_JOG_SPEED, 1.0))
+            elif joystick.get_button(BUTTON_R1):
+                candidates.append((5, 1, MAX_JOG_SPEED, 1.0))
+
+            if joystick.get_button(BUTTON_L2):
+                candidates.append((6, 0, MAX_JOG_SPEED, 1.0))
+            elif joystick.get_button(BUTTON_R2):
+                candidates.append((6, 1, MAX_JOG_SPEED, 1.0))
+
+            candidates = [item for item in candidates if item is not None]
+
+            # Die stärkste Eingabe auswählen. Die API-Jogsteuerung wird
+            # bewusst nicht mit sechs gleichzeitigen Befehlen überlastet.
+            command = max(candidates, key=lambda item: item[3]) if candidates else None
+
+            if command is None:
+                if active_command is not None:
+                    stop_jog(robot)
+                    active_command = None
+            else:
+                joint_id, direction, speed, _strength = command
+                command_key = (joint_id, direction, speed)
+                now = time.monotonic()
+
+                if (command_key != active_command or
+                        now - last_send_time >= RESEND_INTERVAL):
+                    if active_command is not None and command_key[:2] != active_command[:2]:
+                        stop_jog(robot)
+
+                    robot.jog_angle(joint_id, direction, speed)
+                    active_command = command_key
+                    last_send_time = now
+
+            time.sleep(LOOP_DELAY)
+
+    except KeyboardInterrupt:
+        print("\nProgramm wird beendet ...")
+    except Exception as exc:
+        print("FEHLER: {}".format(exc), file=sys.stderr)
+        raise
+    finally:
+        if robot is not None:
+            try:
+                stop_jog(robot)
+            except Exception:
+                pass
+
+        if gpio_started:
+            try:
+                pump_off()
+            except Exception:
+                pass
+            GPIO.cleanup()
+
+        if pygame_started:
+            pygame.quit()
+
+        print("Jog gestoppt; Pumpe AUS (sofern GPIO erreichbar).")
+
+
+if __name__ == "__main__":
+    main()
