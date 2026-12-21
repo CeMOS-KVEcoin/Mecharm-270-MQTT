@@ -1,87 +1,128 @@
-import pygame
+#!/usr/bin/env python3
+"""
+PS3-Controller-Steuerung für Elephant Robotics mechArm 270 Pi.
+
+Belegung:
+  Linker Stick links/rechts  -> Gelenk 1
+  Linker Stick hoch/runter   -> Gelenk 2
+  Rechter Stick hoch/runter  -> Gelenk 3
+  Rechter Stick links/rechts-> Gelenk 4
+  L1 / R1                    -> Gelenk 5
+  L2 / R2                    -> Gelenk 6
+  X                          -> Saugen EIN
+  Kreis                      -> Saugen AUS
+  START                      -> Steuerung aktivieren/deaktivieren
+  SELECT                     -> Jog stoppen und Steuerung deaktivieren
+
+Wichtig:
+- Startet absichtlich deaktiviert. START einmal drücken, um freizugeben.
+- SELECT ist KEIN hardwaremäßiger Not-Aus.
+- Es wird jeweils nur EIN Gelenk gleichzeitig gejoggt. Bei mehreren Eingaben
+  gewinnt die Eingabe mit dem größten Ausschlag.
+- Vor dem Betrieb Arm freiräumen und Geschwindigkeit zunächst niedrig halten.
+"""
+
+import os
 import sys
 import time
-from pymycobot import MechArm270,utils
+import argparse
 
-mc=MechArm270(utils.get_port_list()[0])
-init_angles=[0, 0, 0, 0, 80, 0]
-mc.send_angles(init_angles,50)
-pygame.init()
-pygame.joystick.init()
-button_pressed = False
-hat_pressed=False
-previous_state = [0,0,0,0,0,0]
+import pygame
+import RPi.GPIO as GPIO
+from pymycobot.mecharm import MechArm270
 
-def joy_handler():
-    global button_pressed
-    global hat_pressed
-    global previous_state
-    if event.type == pygame.JOYAXISMOTION:
-        axis = event.axis
-        value = round(event.value, 2)
-        if abs(value) > 0.1:
-            flag = True
-            previous_state[axis] = value
-            if axis==0 and value==-1.00:
-                mc.jog_coord(2,1,10)
-            elif axis==0 and value==1.00:
-                mc.jog_coord(2,0,10)
-            if axis==1 and value==1.00:
-                mc.jog_coord(1,0,10)
-            elif axis==1 and value==-1.00:
-                mc.jog_coord(1,1,10)
-            if axis==2 and value==1.00:
-                mc.jog_angle(6,0,10)
-            elif axis==2 and value==-1.00:
-                mc.jog_angle(6,1,10)
-            if axis==3 and value==1.00:
-                mc.jog_coord(3,0,10)
-            elif axis==3 and value==-1.00:
-                mc.jog_coord(3,1,10)
-        else:
-            if previous_state[axis] != 0:
-                mc.stop()
-                mc.stop()
-                mc.stop()
 
-                previous_state[axis] = 0
+# ---------- Konfiguration ----------
+DEFAULT_PORT = "/dev/ttyAMA0"
+DEFAULT_BAUD = 1_000_000
 
-    if event.type == pygame.JOYBUTTONDOWN:
-        if joystick.get_button(3)==1:
-            mc.set_gripper_state(0,100)
-        if joystick.get_button(0)==1:
-            mc.set_gripper_state(1,100)
+PUMP_PIN_1 = 20
+PUMP_PIN_2 = 21
 
-    if event.type == pygame.JOYHATMOTION:
-        hat_value = joystick.get_hat(0)
-        if hat_value ==(0,-1):
-            mc.jog_angle(5,0,10)
-        elif hat_value ==(0,1):
-            mc.jog_angle(5,1,10)
-        elif hat_value ==(-1,0):
-            mc.jog_angle(4,1,10)
-        elif hat_value ==(1,0):
-            mc.jog_angle(4,0,10)
-        if hat_value != (0, 0):
-            hat_pressed = True
-        else:
-            if hat_pressed:
-                mc.stop()
-                mc.stop()
-                mc.stop()
-                hat_pressed = False
+DEADZONE = 0.18
+MAX_JOG_SPEED = 30       # bewusst konservativ; Bereich der API: 0..100
+MIN_JOG_SPEED = 10
+LOOP_DELAY = 0.04
+RESEND_INTERVAL = 0.25   # erneuert den Jog-Befehl bei geänderter Auslenkung
+SPEED_STEP = 5           # verhindert unnötig viele serielle Befehle
 
-if pygame.joystick.get_count() > 0:
-    joystick = pygame.joystick.Joystick(0)
-    joystick.init()
-else:
-    print("No handle detected")
-    pygame.quit()
-    sys.exit()
-running = True
-while running:
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            running = False
-        joy_handler()
-pygame.quit()
+# Pygame-Achsenzuordnung laut deinem Test
+AXIS_J1 = 0              # linker Stick links/rechts
+AXIS_J2 = 1              # linker Stick hoch/runter
+AXIS_J3 = 4              # rechter Stick hoch/runter
+AXIS_J4 = 3              # rechter Stick links/rechts
+
+# Buttons laut deinem Test
+BUTTON_X = 0
+BUTTON_CIRCLE = 1
+BUTTON_L1 = 4
+BUTTON_R1 = 5
+BUTTON_L2 = 6
+BUTTON_R2 = 7
+BUTTON_SELECT = 8
+BUTTON_START = 9
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def axis_to_command(value, joint_id):
+    """Erzeugt (Gelenk, Richtung, Geschwindigkeit, Stärke) aus einem Stick."""
+    magnitude = abs(value)
+    if magnitude <= DEADZONE:
+        return None
+
+    # Pygame: negativ = oben/links, positiv = unten/rechts.
+    # Elephant API: 0 = Winkel verringern, 1 = Winkel erhöhen.
+    direction = 1 if value > 0 else 0
+    scaled = (magnitude - DEADZONE) / (1.0 - DEADZONE)
+    speed = int(MIN_JOG_SPEED + scaled * (MAX_JOG_SPEED - MIN_JOG_SPEED))
+    speed = int(round(speed / SPEED_STEP) * SPEED_STEP)
+    speed = clamp(speed, MIN_JOG_SPEED, MAX_JOG_SPEED)
+    return (joint_id, direction, speed, magnitude)
+
+
+def stop_jog(robot):
+    """Stoppt eine laufende Jog-Bewegung."""
+    try:
+        robot.jog_stop()
+    except AttributeError:
+        # Fallback für ältere pymycobot-Versionen
+        robot.stop()
+
+
+def pump_off():
+    # Elephant Robotics dokumentiert HIGH/HIGH als Pumpe AUS.
+    GPIO.output(PUMP_PIN_1, GPIO.HIGH)
+    GPIO.output(PUMP_PIN_2, GPIO.HIGH)
+
+
+def pump_on():
+    # Elephant Robotics dokumentiert LOW/LOW als Pumpe EIN.
+    GPIO.output(PUMP_PIN_1, GPIO.LOW)
+    GPIO.output(PUMP_PIN_2, GPIO.LOW)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="PS3-Gamepad für mechArm 270 Pi"
+    )
+    parser.add_argument("--port", default=DEFAULT_PORT,
+                        help="Serieller Port (Standard: %(default)s)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD,
+                        help="Baudrate (Standard: %(default)s)")
+    args = parser.parse_args()
+
+    robot = None
+    pygame_started = False
+    gpio_started = False
+    pump_is_on = False
+    enabled = False
+    running = True
+    previous_buttons = {}
+    active_command = None
+    last_send_time = 0.0
+
+    try:
+        print("Initialisiere GPIO ...")
