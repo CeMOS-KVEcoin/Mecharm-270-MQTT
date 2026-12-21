@@ -29,7 +29,7 @@ import argparse
 
 import pygame
 import RPi.GPIO as GPIO
-from pymycobot.mecharm import MechArm270
+from pymycobot import MechArm270, PI_PORT, PI_BAUD
 
 
 # ---------- Konfiguration ----------
